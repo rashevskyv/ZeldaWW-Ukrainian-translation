@@ -2,7 +2,8 @@
 user's own game dump. The mode in config.json picks the platform:
 
 - ``gc_iso`` / ``disc``: GameCube or Wii image (.iso/.rvz/.gcz/.wia/.ciso) -> ``<name>_UA.iso`` (one file for Dolphin and
-  for the console). A Wii image is detected by its game id in the manifest.
+  for the console). A Wii image is detected by its game id in the manifest. When the repository has a
+  ``Dusklight/*.dusk`` mod, the patcher asks first and can put that mod into Dusklight's mods folder instead.
 - ``wiiu_files``: a Wii U game folder -> ``<name>_UA`` with a Cemu graphic pack and an SDCafiine folder.
 - ``nup``: a Switch 2 ``.nup`` package -> ``<name> (UA).nup`` (updated in place when it can) plus a ``<name> (UA) PC``
   romfs overlay folder that NX2navi and Hookshot read.
@@ -22,7 +23,7 @@ import tempfile
 import urllib.request
 import zipfile
 
-PATCHER_VERSION = "1.3.0"
+PATCHER_VERSION = "1.5.0"
 
 
 def base_dir():
@@ -434,17 +435,21 @@ def build_gc(manifest, repo, work, iso, output):
     build_into(output, lambda temporary: run(tool("gcr.exe") + [root, temporary]))
 
 
+def wii_files(manifest, repo):
+    """``[(source path, path inside the disc's files folder)]`` of the Wii translation: the GameCube files the manifest
+    lists, then the Wii's own files (repo folder ``wii/``), which win."""
+    found = {rel: os.path.join(repo, "files", *rel.split("/")) for rel in manifest["wii"]["files"]}
+    found.update(tree_files(os.path.join(repo, "wii")))
+    return [(path, rel) for rel, path in found.items()]
+
+
 def build_wii(manifest, repo, work, iso, output):
     """Wii disc: only fontres.arc from the GameCube set plus the Wii's own Msgus files (repo folder ``wii/``)."""
     print("Розпакування Wii-образу (wit)...")
     unpacked = os.path.join(work, "UNP_WII")
     run(tool("wit.exe") + ["extract", iso, "-D", unpacked])
     data = os.path.join(unpacked, "DATA", "files")
-    pairs = []
-    for rel in manifest["wii"]["files"]:
-        pairs.append((os.path.join(repo, "files", *rel.split("/")), rel))
-    for rel, path in tree_files(os.path.join(repo, "wii")).items():
-        pairs.append((path, rel))
+    pairs = wii_files(manifest, repo)
     print("Заміна файлів перекладу...")
     for source, rel in pairs:
         target = os.path.join(data, *rel.split("/"))
@@ -453,6 +458,91 @@ def build_wii(manifest, repo, work, iso, output):
         shutil.copyfile(source, target)
     print(f"Збирання образу: {os.path.basename(output)}...")
     build_into(output, lambda temporary: run(tool("wit.exe") + ["copy", unpacked, temporary]))
+
+
+# -- Wii: Riivolution patch ----------------------------------------------------------------------------------------
+
+def riivolution_xml(name, game_id, paths, memory=()):
+    """A Riivolution XML that replaces ``paths`` (disc paths inside the files folder) with the files in ``/name``."""
+    lines = "\n".join(f'\t\t<file disc="/{path}" external="{path}" />' for path in sorted(paths))
+    for address, old, new in memory:
+        lines += f'\n\t\t<memory offset="0x{address:08X}" value="{new}" original="{old}" />'
+    return (
+        '<wiidisc version="1">\n'
+        f'\t<id game="{game_id[:3]}">\n\t\t<region type="{game_id[3]}" />\n\t</id>\n'
+        f'\t<options>\n\t\t<section name="{name}">\n'
+        '\t\t\t<option name="Ukrainian translation" default="1">\n'
+        f'\t\t\t\t<choice name="On"><patch id="{name}" /></choice>\n'
+        '\t\t\t</option>\n\t\t</section>\n\t</options>\n'
+        f'\t<patch id="{name}" root="/{name}">\n{lines}\n\t</patch>\n'
+        '</wiidisc>\n')
+
+
+def dol_memory(header, runs):
+    """``main.dol`` byte runs ``[[file offset, hex old, hex new], ...]`` as ``[(RAM address, old, new)]``. RiftWii does
+    not replace a GameCube main.dol, so these changes go into the XML as memory patches."""
+    word = lambda at: int.from_bytes(header[at:at + 4], "big")
+    sections = [(word(4 * i), word(0x48 + 4 * i), word(0x90 + 4 * i)) for i in range(18)]
+    patches = []
+    for offset, old, new in runs:
+        for start, address, size in sections:
+            if size and start <= offset and offset + len(new) // 2 <= start + size:
+                patches.append((address + offset - start, old.upper(), new.upper()))
+                break
+        else:
+            raise Fail(f"main.dol: зсув {offset:#x} не потрапляє в жодну секцію.")
+    return patches
+
+
+def read_dol_header(manifest, work):
+    """The first 0x100 bytes of main.dol in the user's own GameCube image."""
+    image = pick([p for ext in GC_IMAGES for p in glob.glob(os.path.join(INPUT, "*" + ext))],
+                 "образу гри (" + ", ".join(GC_IMAGES) + ")")
+    iso = prepare_iso(image, work)
+    game_id, revision = read_game_id(iso)
+    if (game_id, revision) != (manifest["game_id"], manifest["revision"]):
+        mismatch(f"образ має ID {game_id} ревізія {revision}, а підтримується {manifest['game_id']}.")
+    with open(iso, "rb") as stream:
+        stream.seek(0x420)
+        stream.seek(int.from_bytes(stream.read(4), "big"))
+        return stream.read(0x100)
+
+
+def patch_riivolution(manifest, repo, work, ctx):
+    """ISO\\<Name>_UA_Riivolution\\: ``riivolution/<Name>_UA.xml`` and the folder ``<Name>_UA`` with the translated files.
+    The folder is the root of an SD card (or of a Dolphin SD folder); the game disc is not changed."""
+    wii = manifest.get("wii")
+    memory = []
+    if wii:
+        game_id, files = wii["game_id"], wii_files(manifest, repo)
+    else:
+        game_id, found = manifest["game_id"], changed_files(repo)
+        files = [(path, rel) for rel, path in found.items() if not rel.startswith("sys/")]
+        dol_patch = found.get("sys/main.dol.dolpatch.json")
+        if dol_patch:
+            with open(dol_patch, encoding="utf-8") as stream:
+                memory = dol_memory(read_dol_header(manifest, work), json.load(stream))
+    name = re.sub(r"[^A-Za-z0-9]+", "", manifest.get("game", "Game").split(":")[-1].split("(")[0]) + "_UA"
+    output = os.path.join(INPUT, name + "_Riivolution")
+    if os.path.isdir(output):
+        shutil.rmtree(output)
+    paths = []
+    for source, rel in files:
+        if not os.path.isfile(source):
+            raise Fail(f"У перекладі немає файлу {rel}.")
+        target = os.path.join(output, name, *rel.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copyfile(source, target)
+        paths.append(rel)
+    xml = os.path.join(output, "riivolution", name + ".xml")
+    os.makedirs(os.path.dirname(xml), exist_ok=True)
+    write_atomic(xml, riivolution_xml(name, game_id, paths, memory).encode("utf-8"))
+    print(f"Файлів у патчі: {len(paths)}.")
+    loader = "Riivolution" if wii else "RiftWii"
+    print(f"Wii: скопіюйте теки riivolution і {name} з {output} у корінь SD-карти, запустіть гру через "
+          f"{loader} і ввімкніть «Ukrainian translation».")
+    print(f"Dolphin: Open Riivolution XML -> {xml}; корінь SD (File -> SD card root) = {output}.")
+    return output
 
 
 # -- Wii U ---------------------------------------------------------------------------------------------------------
@@ -604,6 +694,62 @@ def offer_nx2navi(pc_dir):
     shutil.copyfile(ini, ini + ".bak")
     write_atomic(ini, "\n".join(lines) + "\n")
     print(f"NX2navi: lang = ru, mods_dir = {mods}. Старий файл: {ini}.bak")
+
+
+# -- Dusklight (PC port): the translation as a .dusk mod ------------------------------------------------------------
+
+def pick_target(argv, has_dusk, has_wii, gamecube=False):
+    """'image' (the patched _UA.iso), 'dusk' (Dusklight mod) or 'riivolution' (a Wii Riivolution patch)."""
+    if "--riivolution" in argv and (has_wii or gamecube):
+        return "riivolution"
+    options = [("image", "Dolphin або консоль (образ _UA.iso)")]
+    if has_dusk:
+        options.append(("dusk", "Dusklight (ПК-порт, мод .dusk)"))
+    if has_wii:
+        options.append(("riivolution", "Wii: патч Riivolution (XML і тека файлів, образ не збирається)"))
+    elif gamecube:
+        options.append(("riivolution", "Wii: патч для RiftWii (XML і тека файлів, образ не збирається)"))
+    if len(options) == 1:
+        return "image"
+    print("Для чого патчити?")
+    for number, (_key, label) in enumerate(options, 1):
+        print(f"  [{number}] {label}")
+    try:
+        choice = input("Оберіть номер (1): ").strip()
+    except EOFError:
+        return "image"
+    return options[int(choice) - 1][0] if choice.isdigit() and 1 <= int(choice) <= len(options) else "image"
+
+
+def dusklight_mods(folder):
+    """Dusklight's user mods folder: data_location.json next to dusklight.exe or in %APPDATA% picks the data folder."""
+    pref = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "TwilitRealm", "Dusklight")
+    for place in ([folder] if folder else []) + [pref]:
+        try:
+            with open(os.path.join(place, "data_location.json"), encoding="utf-8") as stream:
+                where = json.load(stream)
+        except (OSError, ValueError):
+            continue
+        if where.get("mode") == "portable" and folder:
+            return os.path.join(folder, "data", "mods")
+        if where.get("mode") == "custom" and where.get("customPath"):
+            return os.path.join(where["customPath"], "mods")
+        break
+    return os.path.join(pref, "mods")
+
+
+def install_dusk(dusk):
+    """Copy the repository's .dusk into Dusklight's mods folder. The game disc stays the original English one."""
+    folder = input("Вкажіть теку Dusklight (там, де dusklight.exe; Enter — стандартна): ").strip().strip('"')
+    if folder and not os.path.isfile(os.path.join(folder, "dusklight.exe")):
+        raise Fail(f"У теці {folder} немає dusklight.exe.")
+    mods = dusklight_mods(folder)
+    os.makedirs(mods, exist_ok=True)
+    target = os.path.join(mods, os.path.basename(dusk))
+    copy_if_changed(dusk, target)
+    print("Dusklight запускайте з оригінальним англійським образом GameCube (GZ2E01); переклад, шрифти HD і "
+          "заголовок дає мод. Увімкніть його в меню Mods.")
+    return target
 
 
 # -- the patcher itself: newer version from the repository ----------------------------------------------------------
@@ -793,7 +939,16 @@ def main(argv):
               + (f" ({head[:7]})" if head else " (версію репозиторію визначити не вдалося)"))
         print_news(config, store.get("_last_commit"), head)
         ctx = {"commit": head, "store": store, "clean": clean}
-        output = MODES[config["mode"]](manifest, repo, work, ctx)
+        dusks = sorted(glob.glob(os.path.join(repo, "Dusklight", "*.dusk")))
+        target = "image"
+        if config["mode"] in ("gc_iso", "disc"):
+            target = pick_target(argv, bool(dusks), bool(manifest.get("wii")), config["mode"] == "gc_iso")
+        if target == "dusk":
+            output = install_dusk(dusks[0])
+        elif target == "riivolution":
+            output = patch_riivolution(manifest, repo, work, ctx)
+        else:
+            output = MODES[config["mode"]](manifest, repo, work, ctx)
         if config["mode"] == "nup":
             offer_nx2navi(output.replace(" (UA).nup", " (UA) PC"))
         if head and store.get("_last_commit") != head:
